@@ -12,7 +12,14 @@ career_service_agents_uat:
   ssh:
     enabled: ${CSA_UAT_SSH_ENABLED:-true}
     host: ${CSA_UAT_SSH_HOST:-ssh.vmock.com}
+    port: ${CSA_UAT_SSH_PORT:-22}
     user: ${CSA_UAT_SSH_USER}
+    # Path to the private key. If omitted, the server tries
+    # ~/.ssh/id_ed25519, ~/.ssh/id_rsa, ~/.ssh/id_ecdsa, ~/.ssh/id_dsa in order.
+    key_path: ${CSA_UAT_SSH_KEY_PATH:-~/.ssh/id_rsa}
+    # Env var name holding the key's passphrase (only if the key is encrypted).
+    # Omit if the key has no passphrase.
+    key_passphrase_env: SSH_KEY_PASSPHRASE
     local_host: 127.0.0.1
     local_port: ${CSA_UAT_SSH_LOCAL_PORT:-13306}
     remote_host: ${CSA_UAT_SSH_REMOTE_HOST:-mysql-dev.vmock.com}

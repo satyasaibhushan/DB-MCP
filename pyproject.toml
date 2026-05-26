@@ -8,6 +8,7 @@ dependencies = [
     "sqlglot>=23.0.0",
     "pymysql>=1.1.0",
     "sshtunnel>=0.4.0",
+    "paramiko>=3.4,<4",
     "pyyaml>=6.0",
 ]
 

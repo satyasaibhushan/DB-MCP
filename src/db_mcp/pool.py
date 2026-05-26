@@ -8,17 +8,42 @@ tunnel when the pool drains.
 
 from __future__ import annotations
 
+import os
 import threading
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Iterator
 
+import paramiko
 import pymysql
 from pymysql.connections import Connection
 from sshtunnel import SSHTunnelForwarder
 
-from .profiles import Profile
+from .profiles import Profile, SSHConfig
+
+
+# Old SSH servers don't advertise server-sig-algs and don't accept rsa-sha2-*
+# signatures; OpenSSH falls back to legacy ssh-rsa (SHA-1) automatically,
+# paramiko doesn't. ssh-dss is also disabled to dodge a crash in the modern
+# cryptography backend on DSA keys found in ssh-agent.
+_DISABLED_PUBKEYS = ["rsa-sha2-512", "rsa-sha2-256", "ssh-dss"]
+
+
+def _start_tunnel_with_legacy_rsa(tunnel: SSHTunnelForwarder) -> None:
+    """Open the tunnel with disabled_algorithms injected into paramiko.Transport."""
+    original_init = paramiko.Transport.__init__
+
+    def patched(self, *args, **kwargs):  # type: ignore[no-redef]
+        kwargs.setdefault("disabled_algorithms", {"pubkeys": _DISABLED_PUBKEYS})
+        return original_init(self, *args, **kwargs)
+
+    paramiko.Transport.__init__ = patched  # type: ignore[method-assign]
+    try:
+        tunnel.start()
+    finally:
+        paramiko.Transport.__init__ = original_init  # type: ignore[method-assign]
 
 
 class PoolError(Exception):
@@ -45,6 +70,21 @@ class ConnectionPool:
 
     # ---- tunnel ----
 
+    def _resolve_key_path(self, ssh: SSHConfig) -> str | None:
+        """Find an SSH private key to use. Explicit profile key wins; otherwise
+        try the standard ~/.ssh defaults so GUI-launched clients still work."""
+        if ssh.key_path:
+            p = Path(ssh.key_path).expanduser()
+            if not p.exists():
+                raise PoolError(f"SSH key not found: {p}")
+            return str(p)
+        home_ssh = Path.home() / ".ssh"
+        for name in ("id_ed25519", "id_rsa", "id_ecdsa", "id_dsa"):
+            candidate = home_ssh / name
+            if candidate.exists():
+                return str(candidate)
+        return None
+
     def _ensure_tunnel(self) -> tuple[str, int]:
         """Return (host, port) to connect MySQL on, opening SSH tunnel if needed."""
         ssh = self.profile.ssh
@@ -53,14 +93,26 @@ class ConnectionPool:
 
         if self._tunnel is None or not self._tunnel.is_active:
             bind_port = ssh.local_port or 0
-            tunnel = SSHTunnelForwarder(
-                (ssh.host, 22),
-                ssh_username=ssh.user,
-                remote_bind_address=(ssh.remote_host, ssh.remote_port),
-                local_bind_address=(ssh.local_host, bind_port),
-                allow_agent=True,
-            )
-            tunnel.start()
+            kwargs: dict[str, Any] = {
+                "ssh_username": ssh.user,
+                "remote_bind_address": (ssh.remote_host, ssh.remote_port),
+                "local_bind_address": (ssh.local_host, bind_port),
+                # Don't auto-scan ~/.ssh — agents often hold DSA/legacy keys
+                # that blow up the modern cryptography backend during retries.
+                "host_pkey_directories": [],
+            }
+            key_path = self._resolve_key_path(ssh)
+            if key_path:
+                kwargs["ssh_pkey"] = key_path
+                kwargs["allow_agent"] = False
+            else:
+                kwargs["allow_agent"] = True
+            if ssh.key_passphrase_env:
+                pp = os.environ.get(ssh.key_passphrase_env)
+                if pp:
+                    kwargs["ssh_private_key_password"] = pp
+            tunnel = SSHTunnelForwarder((ssh.host, ssh.port), **kwargs)
+            _start_tunnel_with_legacy_rsa(tunnel)
             self._tunnel = tunnel
         return self._tunnel.local_bind_host, self._tunnel.local_bind_port
 

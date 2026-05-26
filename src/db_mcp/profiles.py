@@ -24,11 +24,14 @@ class ProfileError(Exception):
 class SSHConfig:
     enabled: bool
     host: str | None = None
+    port: int = 22
     user: str | None = None
     local_host: str = "127.0.0.1"
     local_port: int | None = None
     remote_host: str | None = None
     remote_port: int | None = None
+    key_path: str | None = None
+    key_passphrase_env: str | None = None
 
 
 @dataclass(frozen=True)
@@ -154,14 +157,23 @@ def _parse_ssh(raw: dict[str, Any] | None) -> SSHConfig:
     elif local_port == "" or local_port is None:
         local_port = None
 
+    port = raw.get("port", 22)
+    if isinstance(port, str) and port.strip():
+        port = int(port)
+    elif not port:
+        port = 22
+
     return SSHConfig(
         enabled=True,
         host=raw["host"],
+        port=int(port),
         user=raw["user"],
         local_host=raw.get("local_host", "127.0.0.1") or "127.0.0.1",
         local_port=local_port,
         remote_host=raw["remote_host"],
         remote_port=int(raw["remote_port"]),
+        key_path=raw.get("key_path") or None,
+        key_passphrase_env=raw.get("key_passphrase_env") or None,
     )
 
 
