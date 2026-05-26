@@ -15,7 +15,14 @@ from mcp.types import TextContent, Tool
 from . import sqlparser
 from .approval import ApprovalError, ApprovalStore
 from .audit import AuditLogger, default_audit_dir
-from .executor import DEFAULT_ROW_LIMIT, execute_explain, execute_read, execute_write
+from .executor import (
+    DEFAULT_ROW_LIMIT,
+    describe_table,
+    execute_explain,
+    execute_read,
+    execute_write,
+    list_tables,
+)
 from .policy import Allow, Deny, check_read, check_write
 from .pool import PoolRegistry
 from .profiles import Profile, ProfileError, default_profiles_path, load_profiles
@@ -169,6 +176,32 @@ class DBMCPServer:
                     },
                 ),
                 Tool(
+                    name="db_list_tables",
+                    description="List tables in the profile's database. Optional MySQL LIKE pattern (e.g. 'user_%').",
+                    inputSchema={
+                        "type": "object",
+                        "properties": {
+                            "profile": {"type": "string"},
+                            "like": {"type": "string"},
+                        },
+                        "required": ["profile"],
+                        "additionalProperties": False,
+                    },
+                ),
+                Tool(
+                    name="db_describe_table",
+                    description="Return column metadata (name, type, null, key, default, comment) for one table.",
+                    inputSchema={
+                        "type": "object",
+                        "properties": {
+                            "profile": {"type": "string"},
+                            "table": {"type": "string"},
+                        },
+                        "required": ["profile", "table"],
+                        "additionalProperties": False,
+                    },
+                ),
+                Tool(
                     name="db_explain",
                     description="Run EXPLAIN for a read query or approved write candidate. No row cap.",
                     inputSchema={
@@ -212,6 +245,20 @@ class DBMCPServer:
                         arguments["profile"],
                         arguments["sql"],
                         arguments["approval_token"],
+                    )
+
+                if name == "db_list_tables":
+                    return await asyncio.to_thread(
+                        self._handle_list_tables,
+                        arguments["profile"],
+                        arguments.get("like"),
+                    )
+
+                if name == "db_describe_table":
+                    return await asyncio.to_thread(
+                        self._handle_describe_table,
+                        arguments["profile"],
+                        arguments["table"],
                     )
 
                 if name == "db_explain":
@@ -381,6 +428,53 @@ class DBMCPServer:
             "elapsed_ms": round(result.elapsed_ms, 2),
         })
 
+    def _handle_list_tables(
+        self, profile_name: str, like: str | None
+    ) -> list[TextContent]:
+        profile = self._get_profile(profile_name)
+        try:
+            result = list_tables(self.pools.get(profile), like=like)
+        except Exception as e:
+            return _err(_summarize_db_error(e))
+        self.audit.log(
+            profile=profile_name, operation="SHOW_TABLES", tables=(),
+            sql_hash="", sql_preview=f"SHOW TABLES{(' LIKE ' + repr(like)) if like else ''}",
+            decision="executed", elapsed_ms=result.elapsed_ms,
+        )
+        return _text({
+            "tables": [r[0] for r in result.rows],
+            "row_count": result.row_count,
+            "elapsed_ms": round(result.elapsed_ms, 2),
+        })
+
+    def _handle_describe_table(
+        self, profile_name: str, table: str
+    ) -> list[TextContent]:
+        profile = self._get_profile(profile_name)
+        # Reuse the read policy to confirm this table is readable.
+        if "*" not in profile.permissions.reads.allow_tables:
+            allow = profile.permissions.reads.allow_tables
+            if table not in allow and table.lower() not in (a.lower() for a in allow):
+                return _err(f"Table {table!r} is not in this profile's read allow list")
+        try:
+            result = describe_table(self.pools.get(profile), table)
+        except ValueError as e:
+            return _err(str(e))
+        except Exception as e:
+            return _err(_summarize_db_error(e))
+        self.audit.log(
+            profile=profile_name, operation="DESCRIBE", tables=(table,),
+            sql_hash="", sql_preview=f"SHOW FULL COLUMNS FROM `{table}`",
+            decision="executed", elapsed_ms=result.elapsed_ms,
+        )
+        return _text({
+            "table": table,
+            "columns": result.columns,
+            "rows": result.rows,
+            "row_count": result.row_count,
+            "elapsed_ms": round(result.elapsed_ms, 2),
+        })
+
     def _handle_explain(self, profile_name: str, sql: str) -> list[TextContent]:
         profile = self._get_profile(profile_name)
         try:
@@ -437,11 +531,28 @@ def build_server() -> DBMCPServer:
     ))
     _load_dotenv(secrets_path)
     profiles = load_profiles(profiles_path)
+    pools = PoolRegistry()
+    # Pre-warm pools for profiles that opt in, in background threads so we
+    # don't block server startup if a tunnel is slow.
+    import threading
+
+    def _warm(p: Profile) -> None:
+        try:
+            with pools.get(p).acquire():
+                pass
+        except Exception:
+            # First-query cost will surface the error visibly; don't crash startup.
+            pass
+
+    for p in profiles.values():
+        if p.pool.prewarm:
+            threading.Thread(target=_warm, args=(p,), daemon=True).start()
+
     return DBMCPServer(
         profiles=profiles,
         approvals=ApprovalStore(ttl_seconds=300),
         audit=AuditLogger(default_audit_dir()),
-        pools=PoolRegistry(),
+        pools=pools,
     )
 
 

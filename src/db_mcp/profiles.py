@@ -39,6 +39,7 @@ class PoolConfig:
     max_size: int = 5
     idle_timeout_seconds: int = 300
     acquire_timeout_seconds: int = 10
+    prewarm: bool = False  # open one connection at server startup
 
 
 @dataclass(frozen=True)
@@ -180,10 +181,14 @@ def _parse_ssh(raw: dict[str, Any] | None) -> SSHConfig:
 def _parse_pool(raw: dict[str, Any] | None) -> PoolConfig:
     if not raw:
         return PoolConfig()
+    prewarm = raw.get("prewarm", False)
+    if isinstance(prewarm, str):
+        prewarm = prewarm.strip().lower() in ("1", "true", "yes", "on")
     return PoolConfig(
         max_size=int(raw.get("max_size", 5)),
         idle_timeout_seconds=int(raw.get("idle_timeout_seconds", 300)),
         acquire_timeout_seconds=int(raw.get("acquire_timeout_seconds", 10)),
+        prewarm=bool(prewarm),
     )
 
 

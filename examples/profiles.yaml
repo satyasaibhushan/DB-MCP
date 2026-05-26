@@ -29,6 +29,8 @@ career_service_agents_uat:
     max_size: 5
     idle_timeout_seconds: 300
     acquire_timeout_seconds: 10
+    # Open one connection at server startup so the first query is hot.
+    prewarm: true
 
   permissions:
     reads:
