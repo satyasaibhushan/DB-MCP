@@ -1,0 +1,54 @@
+# All string fields support ${VAR} and ${VAR:-default} env interpolation.
+# Put secrets in ~/.db-access/secrets.env (loaded automatically) or your shell.
+
+career_service_agents_uat:
+  driver: mysql
+  host: ${CSA_UAT_HOST:-mysql-dev.vmock.com}
+  port: ${CSA_UAT_PORT:-3306}
+  database: ${CSA_UAT_DB:-career_service_agent_system}
+  username: ${CSA_UAT_USER}
+  password: ${CSA_UAT_PASSWORD}
+
+  ssh:
+    enabled: ${CSA_UAT_SSH_ENABLED:-true}
+    host: ${CSA_UAT_SSH_HOST:-ssh.vmock.com}
+    user: ${CSA_UAT_SSH_USER}
+    local_host: 127.0.0.1
+    local_port: ${CSA_UAT_SSH_LOCAL_PORT:-13306}
+    remote_host: ${CSA_UAT_SSH_REMOTE_HOST:-mysql-dev.vmock.com}
+    remote_port: ${CSA_UAT_SSH_REMOTE_PORT:-3306}
+
+  pool:
+    max_size: 5
+    idle_timeout_seconds: 300
+    acquire_timeout_seconds: 10
+
+  permissions:
+    reads:
+      allow_tables:
+        - "*"
+
+    writes:
+      require_user_approval: true
+      deny_without_where:
+        - UPDATE
+        - DELETE
+      allowed:
+        tool_failures:
+          - UPDATE
+        pending_elicitations:
+          - INSERT
+          - UPDATE
+          - DELETE
+
+    blocked_operations:
+      - DROP
+      - ALTER
+      - CREATE
+      - TRUNCATE
+      - GRANT
+      - REVOKE
+      - LOCK
+      - UNLOCK
+      - LOAD
+      - CALL

@@ -1,0 +1,32 @@
+[project]
+name = "db-mcp"
+version = "0.1.0"
+description = "MCP server providing policy-enforced database access for AI agents."
+requires-python = ">=3.10"
+dependencies = [
+    "mcp>=1.0.0",
+    "sqlglot>=23.0.0",
+    "pymysql>=1.1.0",
+    "sshtunnel>=0.4.0",
+    "pyyaml>=6.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.23",
+]
+
+[project.scripts]
+db-mcp = "db_mcp.server:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
