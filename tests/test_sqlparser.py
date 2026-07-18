@@ -78,3 +78,39 @@ def test_normalize_strips_trailing_semicolon():
     a = sqlparser.normalize("SELECT 1;")
     b = sqlparser.normalize("SELECT 1")
     assert a == b
+
+
+def test_driver_sql_converts_placeholders():
+    converted, count = sqlparser.driver_sql(
+        "SELECT id FROM thread_messages WHERE content LIKE ? AND role = ?"
+    )
+    assert count == 2
+    assert converted == "SELECT id FROM thread_messages WHERE content LIKE %s AND role = %s"
+
+
+def test_driver_sql_ignores_question_mark_in_string_literal():
+    converted, count = sqlparser.driver_sql("SELECT * FROM t WHERE a = 'what?' AND b = ?")
+    assert count == 1
+    assert converted == "SELECT * FROM t WHERE a = 'what?' AND b = %s"
+
+
+def test_driver_sql_doubles_percent_literals():
+    converted, count = sqlparser.driver_sql(
+        "SELECT DATE_FORMAT(created_at, '%Y') FROM t WHERE content LIKE ?"
+    )
+    assert count == 1
+    assert "'%%Y'" in converted
+    assert converted.endswith("LIKE %s")
+
+
+def test_driver_sql_no_placeholders():
+    converted, count = sqlparser.driver_sql("SELECT 1")
+    assert count == 0
+    assert converted == "SELECT 1"
+
+
+def test_parse_accepts_question_mark_placeholder():
+    p = sqlparser.parse("SELECT id FROM thread_messages WHERE content LIKE ?")
+    assert p.statement_type == "SELECT"
+    assert p.tables == ("thread_messages",)
+    assert p.has_where

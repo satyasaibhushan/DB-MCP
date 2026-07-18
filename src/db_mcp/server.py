@@ -130,13 +130,18 @@ class DBMCPServer:
                     name="db_query",
                     description=(
                         "Run a read-only SELECT query. Rejects writes and blocked operations. "
-                        f"SELECT results are capped at {DEFAULT_ROW_LIMIT} rows by default."
+                        f"SELECT results are capped at {DEFAULT_ROW_LIMIT} rows by default. "
+                        "Supports positional `?` placeholders bound via `params`."
                     ),
                     inputSchema={
                         "type": "object",
                         "properties": {
                             "profile": {"type": "string"},
                             "sql": {"type": "string"},
+                            "params": {
+                                "type": "array",
+                                "items": {"type": ["string", "number", "boolean", "null"]},
+                            },
                             "limit": {"type": "integer", "minimum": 1},
                             "timeout_seconds": {"type": "integer", "minimum": 1},
                         },
@@ -232,6 +237,7 @@ class DBMCPServer:
                         arguments["profile"],
                         arguments["sql"],
                         int(arguments.get("limit") or DEFAULT_ROW_LIMIT),
+                        arguments.get("params"),
                     )
 
                 if name == "db_plan_write":
@@ -274,7 +280,9 @@ class DBMCPServer:
 
     # ---- handlers ----
 
-    def _handle_query(self, profile_name: str, sql: str, limit: int) -> list[TextContent]:
+    def _handle_query(
+        self, profile_name: str, sql: str, limit: int, params: list | None = None
+    ) -> list[TextContent]:
         profile = self._get_profile(profile_name)
         try:
             parsed = sqlparser.parse(sql)
@@ -297,8 +305,30 @@ class DBMCPServer:
             )
             return _err(decision.reason)
 
+        params = list(params or [])
         try:
-            result = execute_read(self.pools.get(profile), parsed.sql, limit=limit)
+            converted, n_placeholders = sqlparser.driver_sql(parsed.sql)
+        except sqlparser.SQLParseError as e:
+            return _err(str(e))
+        if n_placeholders != len(params):
+            self.audit.log(
+                profile=profile_name, operation=parsed.statement_type,
+                tables=parsed.tables, sql_hash=sql_h,
+                sql_preview=sqlparser.redact(sql), decision="rejected",
+                error=f"placeholder/params mismatch: {n_placeholders} vs {len(params)}",
+            )
+            return _err(
+                f"Query has {n_placeholders} '?' placeholder(s) but "
+                f"{len(params)} param(s) were provided"
+            )
+
+        try:
+            result = execute_read(
+                self.pools.get(profile),
+                converted if params else parsed.sql,
+                limit=limit,
+                params=params or None,
+            )
         except Exception as e:
             self.audit.log(
                 profile=profile_name, operation=parsed.statement_type,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -31,12 +32,17 @@ def _wrap_with_limit(sql: str, limit: int) -> str:
     return f"SELECT * FROM (\n{sql}\n) AS _capped LIMIT {limit + 1}"
 
 
-def execute_read(pool: ConnectionPool, sql: str, limit: int = DEFAULT_ROW_LIMIT) -> ReadResult:
+def execute_read(
+    pool: ConnectionPool,
+    sql: str,
+    limit: int = DEFAULT_ROW_LIMIT,
+    params: Sequence[Any] | None = None,
+) -> ReadResult:
     wrapped = _wrap_with_limit(sql, limit)
     start = time.perf_counter()
     with pool.acquire() as conn:
         with conn.cursor() as cur:
-            cur.execute(wrapped)
+            cur.execute(wrapped, tuple(params) if params else None)
             fetched = cur.fetchall()
             columns = [d[0] for d in cur.description] if cur.description else []
     elapsed_ms = (time.perf_counter() - start) * 1000

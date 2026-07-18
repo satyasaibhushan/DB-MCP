@@ -21,7 +21,10 @@ career_service_agents_uat:
     # Omit if the key has no passphrase.
     key_passphrase_env: SSH_KEY_PASSPHRASE
     local_host: 127.0.0.1
-    local_port: ${CSA_UAT_SSH_LOCAL_PORT:-13306}
+    # Leave empty for a dynamically allocated free port (recommended). A fixed
+    # port collides when multiple clients (Codex + Claude) each spawn their own
+    # db-mcp process and try to bind the same port.
+    local_port: ${CSA_UAT_SSH_LOCAL_PORT:-}
     remote_host: ${CSA_UAT_SSH_REMOTE_HOST:-mysql-dev.vmock.com}
     remote_port: ${CSA_UAT_SSH_REMOTE_PORT:-3306}
 

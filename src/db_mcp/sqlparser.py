@@ -9,6 +9,7 @@ from dataclasses import dataclass
 import sqlglot
 from sqlglot import exp
 from sqlglot.optimizer.scope import build_scope
+from sqlglot.tokens import TokenType
 
 
 class SQLParseError(Exception):
@@ -125,6 +126,37 @@ def normalize(sql: str) -> str:
 
 def sql_hash(normalized_sql: str) -> str:
     return hashlib.sha256(normalized_sql.encode("utf-8")).hexdigest()
+
+
+def driver_sql(sql: str) -> tuple[str, int]:
+    """Rewrite `?` placeholders to pymysql's `%s` style.
+
+    Returns the rewritten SQL and the placeholder count. Positions come from
+    the tokenizer, so `?` inside string literals is left alone. Literal `%`
+    characters are doubled because pymysql runs %-interpolation over the query
+    whenever args are passed; only use the rewritten SQL when binding params.
+    """
+    try:
+        tokens = sqlglot.Dialect.get_or_raise("mysql").tokenize(sql)
+    except Exception as e:
+        raise SQLParseError(f"SQL tokenize error: {e}") from e
+
+    starts = set()
+    for t in tokens:
+        if t.token_type is TokenType.PLACEHOLDER:
+            if sql[t.start : t.end + 1] != "?":
+                raise SQLParseError("Only positional '?' placeholders are supported")
+            starts.add(t.start)
+
+    out = []
+    for i, ch in enumerate(sql):
+        if i in starts:
+            out.append("%s")
+        elif ch == "%":
+            out.append("%%")
+        else:
+            out.append(ch)
+    return "".join(out), len(starts)
 
 
 def parse(sql: str) -> ParsedSQL:

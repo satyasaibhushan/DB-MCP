@@ -174,6 +174,7 @@ Inputs:
 
 - `profile`
 - `sql`
+- optional `params` — values bound to positional `?` placeholders in `sql`
 - optional `limit`
 - optional `timeout_seconds`
 
@@ -181,6 +182,8 @@ Behavior:
 
 - Rejects writes.
 - Rejects blocked or unknown operations.
+- Rejects a placeholder/params count mismatch.
+- Binds `params` server-side via the driver; param values are not written to the audit log.
 - Opens SSH tunnel when configured.
 - Executes the query.
 - Returns rows, column names, row count, and elapsed time.
