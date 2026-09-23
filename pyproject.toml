@@ -4,12 +4,15 @@ version = "0.1.0"
 description = "MCP server providing policy-enforced database access for AI agents."
 requires-python = ">=3.10"
 dependencies = [
-    "mcp>=1.0.0",
+    "mcp>=2.2,<3",
     "sqlglot>=23.0.0",
     "pymysql>=1.1.0",
     "sshtunnel>=0.4.0",
     "paramiko>=3.4,<4",
     "pyyaml>=6.0",
+    "jsonschema>=4.20",
+    "starlette>=0.48",
+    "uvicorn>=0.31.1",
 ]
 
 [project.optional-dependencies]

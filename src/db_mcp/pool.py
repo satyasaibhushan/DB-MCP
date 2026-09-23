@@ -30,20 +30,41 @@ from .profiles import Profile, SSHConfig
 # cryptography backend on DSA keys found in ssh-agent.
 _DISABLED_PUBKEYS = ["rsa-sha2-512", "rsa-sha2-256", "ssh-dss"]
 
+# Tunnels for different profiles open concurrently (prewarm threads, parallel
+# tool calls), so the injection can't be a save/patch/restore of the global
+# Transport.__init__: overlapping pairs race and can leave the patch on for
+# good. Instead a wrapper is installed once and only injects for the thread
+# that is inside _start_tunnel_with_legacy_rsa (sshtunnel builds the
+# Transport synchronously in start()).
+_legacy_rsa = threading.local()
+_patch_lock = threading.Lock()
+_patch_installed = False
+
+
+def _install_transport_patch() -> None:
+    global _patch_installed
+    with _patch_lock:
+        if _patch_installed:
+            return
+        original_init = paramiko.Transport.__init__
+
+        def patched(self, *args, **kwargs):  # type: ignore[no-redef]
+            if getattr(_legacy_rsa, "active", False):
+                kwargs.setdefault("disabled_algorithms", {"pubkeys": _DISABLED_PUBKEYS})
+            return original_init(self, *args, **kwargs)
+
+        paramiko.Transport.__init__ = patched  # type: ignore[method-assign]
+        _patch_installed = True
+
 
 def _start_tunnel_with_legacy_rsa(tunnel: SSHTunnelForwarder) -> None:
     """Open the tunnel with disabled_algorithms injected into paramiko.Transport."""
-    original_init = paramiko.Transport.__init__
-
-    def patched(self, *args, **kwargs):  # type: ignore[no-redef]
-        kwargs.setdefault("disabled_algorithms", {"pubkeys": _DISABLED_PUBKEYS})
-        return original_init(self, *args, **kwargs)
-
-    paramiko.Transport.__init__ = patched  # type: ignore[method-assign]
+    _install_transport_patch()
+    _legacy_rsa.active = True
     try:
         tunnel.start()
     finally:
-        paramiko.Transport.__init__ = original_init  # type: ignore[method-assign]
+        _legacy_rsa.active = False
 
 
 class PoolError(Exception):
@@ -69,6 +90,9 @@ class ConnectionPool:
         self._idle: list[_Entry] = []
         self._in_use: int = 0
         self._tunnel: SSHTunnelForwarder | None = None
+        # Connections open outside _lock, so concurrent first acquires would
+        # otherwise each start a tunnel and leak all but the last one.
+        self._tunnel_lock = threading.Lock()
         self._closed = False
         self._reaper_thread: threading.Thread | None = None
         self._reaper_stop = threading.Event()
@@ -96,6 +120,10 @@ class ConnectionPool:
         if not ssh.enabled:
             return self.profile.host, self.profile.port
 
+        with self._tunnel_lock:
+            return self._ensure_tunnel_locked(ssh)
+
+    def _ensure_tunnel_locked(self, ssh: SSHConfig) -> tuple[str, int]:
         if self._tunnel is None or not self._tunnel.is_active:
             bind_port = ssh.local_port or 0
             kwargs: dict[str, Any] = {
@@ -127,12 +155,13 @@ class ConnectionPool:
         return self._tunnel.local_bind_host, self._tunnel.local_bind_port
 
     def _teardown_tunnel(self) -> None:
-        if self._tunnel is not None:
-            try:
-                self._tunnel.stop()
-            except Exception:
-                pass
-            self._tunnel = None
+        with self._tunnel_lock:
+            if self._tunnel is not None:
+                try:
+                    self._tunnel.stop()
+                except Exception:
+                    pass
+                self._tunnel = None
 
     # ---- connections ----
 

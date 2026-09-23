@@ -2,15 +2,25 @@
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import json
 import os
+from importlib import metadata
 from pathlib import Path
 from typing import Any
 
-from mcp.server import Server
+import jsonschema
+from mcp.server import Server, ServerRequestContext
 from mcp.server.stdio import stdio_server
-from mcp.types import TextContent, Tool
+from mcp.types import (
+    CallToolRequestParams,
+    CallToolResult,
+    ListToolsResult,
+    PaginatedRequestParams,
+    TextContent,
+    Tool,
+)
 
 from . import sqlparser
 from .approval import ApprovalError, ApprovalStore
@@ -79,12 +89,136 @@ def _err(message: str) -> list[TextContent]:
     return _text({"error": message})
 
 
+def _package_version() -> str:
+    try:
+        return metadata.version("db-mcp")
+    except metadata.PackageNotFoundError:
+        return ""
+
+
 def _summarize_db_error(e: Exception) -> str:
     """Strip likely-sensitive payload fragments from a DB driver error."""
     msg = str(e)
     if len(msg) > 200:
         msg = msg[:200] + "…"
     return f"{type(e).__name__}: {msg}"
+
+
+def _tool_definitions() -> list[Tool]:
+    return [
+        Tool(
+            name="db_list_profiles",
+            description="List available DB profiles and their high-level capabilities. Never exposes secrets.",
+            input_schema={"type": "object", "properties": {}, "additionalProperties": False},
+        ),
+        Tool(
+            name="db_describe_profile",
+            description="Show detailed permissions for one profile. Never exposes secrets.",
+            input_schema={
+                "type": "object",
+                "properties": {"profile": {"type": "string"}},
+                "required": ["profile"],
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="db_query",
+            description=(
+                "Run a read-only SELECT query. Rejects writes and blocked operations. "
+                f"SELECT results are capped at {DEFAULT_ROW_LIMIT} rows by default. "
+                "Supports positional `?` placeholders bound via `params`."
+            ),
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "profile": {"type": "string"},
+                    "sql": {"type": "string"},
+                    "params": {
+                        "type": "array",
+                        "items": {"type": ["string", "number", "boolean", "null"]},
+                    },
+                    "limit": {"type": "integer", "minimum": 1},
+                    "timeout_seconds": {"type": "integer", "minimum": 1},
+                },
+                "required": ["profile", "sql"],
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="db_plan_write",
+            description=(
+                "Validate a write query without executing it. If allowed, returns an "
+                "approval_token to pass to db_execute_write. Tokens are single-use and "
+                "expire after 5 minutes."
+            ),
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "profile": {"type": "string"},
+                    "sql": {"type": "string"},
+                },
+                "required": ["profile", "sql"],
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="db_execute_write",
+            description="Execute a previously approved write query inside a transaction.",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "profile": {"type": "string"},
+                    "sql": {"type": "string"},
+                    "approval_token": {"type": "string"},
+                },
+                "required": ["profile", "sql", "approval_token"],
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="db_list_tables",
+            description="List tables in the profile's database. Optional MySQL LIKE pattern (e.g. 'user_%').",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "profile": {"type": "string"},
+                    "like": {"type": "string"},
+                },
+                "required": ["profile"],
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="db_describe_table",
+            description="Return column metadata (name, type, null, key, default, comment) for one table.",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "profile": {"type": "string"},
+                    "table": {"type": "string"},
+                },
+                "required": ["profile", "table"],
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="db_explain",
+            description="Run EXPLAIN for a read query or approved write candidate. No row cap.",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "profile": {"type": "string"},
+                    "sql": {"type": "string"},
+                },
+                "required": ["profile", "sql"],
+                "additionalProperties": False,
+            },
+        ),
+    ]
+
+
+def _error_result(message: str) -> CallToolResult:
+    return CallToolResult(content=[TextContent(type="text", text=message)], is_error=True)
 
 
 class DBMCPServer:
@@ -99,185 +233,99 @@ class DBMCPServer:
         self.approvals = approvals
         self.audit = audit
         self.pools = pools
-        self.server: Server = Server("db-mcp")
-        self._register()
+        self.tools = _tool_definitions()
+        self._tools_by_name = {t.name: t for t in self.tools}
+        self.server: Server = Server(
+            "db-mcp",
+            version=_package_version(),
+            on_list_tools=self._list_tools,
+            on_call_tool=self._call_tool,
+        )
 
     def _get_profile(self, name: str) -> Profile:
         if name not in self.profiles:
             raise ProfileError(f"Unknown profile: {name!r}")
         return self.profiles[name]
 
-    def _register(self) -> None:
-        @self.server.list_tools()
-        async def list_tools() -> list[Tool]:
-            return [
-                Tool(
-                    name="db_list_profiles",
-                    description="List available DB profiles and their high-level capabilities. Never exposes secrets.",
-                    inputSchema={"type": "object", "properties": {}, "additionalProperties": False},
-                ),
-                Tool(
-                    name="db_describe_profile",
-                    description="Show detailed permissions for one profile. Never exposes secrets.",
-                    inputSchema={
-                        "type": "object",
-                        "properties": {"profile": {"type": "string"}},
-                        "required": ["profile"],
-                        "additionalProperties": False,
-                    },
-                ),
-                Tool(
-                    name="db_query",
-                    description=(
-                        "Run a read-only SELECT query. Rejects writes and blocked operations. "
-                        f"SELECT results are capped at {DEFAULT_ROW_LIMIT} rows by default. "
-                        "Supports positional `?` placeholders bound via `params`."
-                    ),
-                    inputSchema={
-                        "type": "object",
-                        "properties": {
-                            "profile": {"type": "string"},
-                            "sql": {"type": "string"},
-                            "params": {
-                                "type": "array",
-                                "items": {"type": ["string", "number", "boolean", "null"]},
-                            },
-                            "limit": {"type": "integer", "minimum": 1},
-                            "timeout_seconds": {"type": "integer", "minimum": 1},
-                        },
-                        "required": ["profile", "sql"],
-                        "additionalProperties": False,
-                    },
-                ),
-                Tool(
-                    name="db_plan_write",
-                    description=(
-                        "Validate a write query without executing it. If allowed, returns an "
-                        "approval_token to pass to db_execute_write. Tokens are single-use and "
-                        "expire after 5 minutes."
-                    ),
-                    inputSchema={
-                        "type": "object",
-                        "properties": {
-                            "profile": {"type": "string"},
-                            "sql": {"type": "string"},
-                        },
-                        "required": ["profile", "sql"],
-                        "additionalProperties": False,
-                    },
-                ),
-                Tool(
-                    name="db_execute_write",
-                    description="Execute a previously approved write query inside a transaction.",
-                    inputSchema={
-                        "type": "object",
-                        "properties": {
-                            "profile": {"type": "string"},
-                            "sql": {"type": "string"},
-                            "approval_token": {"type": "string"},
-                        },
-                        "required": ["profile", "sql", "approval_token"],
-                        "additionalProperties": False,
-                    },
-                ),
-                Tool(
-                    name="db_list_tables",
-                    description="List tables in the profile's database. Optional MySQL LIKE pattern (e.g. 'user_%').",
-                    inputSchema={
-                        "type": "object",
-                        "properties": {
-                            "profile": {"type": "string"},
-                            "like": {"type": "string"},
-                        },
-                        "required": ["profile"],
-                        "additionalProperties": False,
-                    },
-                ),
-                Tool(
-                    name="db_describe_table",
-                    description="Return column metadata (name, type, null, key, default, comment) for one table.",
-                    inputSchema={
-                        "type": "object",
-                        "properties": {
-                            "profile": {"type": "string"},
-                            "table": {"type": "string"},
-                        },
-                        "required": ["profile", "table"],
-                        "additionalProperties": False,
-                    },
-                ),
-                Tool(
-                    name="db_explain",
-                    description="Run EXPLAIN for a read query or approved write candidate. No row cap.",
-                    inputSchema={
-                        "type": "object",
-                        "properties": {
-                            "profile": {"type": "string"},
-                            "sql": {"type": "string"},
-                        },
-                        "required": ["profile", "sql"],
-                        "additionalProperties": False,
-                    },
-                ),
-            ]
+    async def _list_tools(
+        self, ctx: ServerRequestContext, params: PaginatedRequestParams | None
+    ) -> ListToolsResult:
+        return ListToolsResult(tools=self.tools)
 
-        @self.server.call_tool()
-        async def call_tool(name: str, arguments: dict[str, Any]) -> list[TextContent]:
-            try:
-                if name == "db_list_profiles":
-                    return _text([_summary_for_profile(p) for p in self.profiles.values()])
+    async def _call_tool(
+        self, ctx: ServerRequestContext, params: CallToolRequestParams
+    ) -> CallToolResult:
+        # Keeps the v1 decorator's contract: schema-invalid input and any
+        # escaped exception come back as is_error results the model can read,
+        # never as JSON-RPC errors.
+        arguments = params.arguments or {}
+        try:
+            tool = self._tools_by_name.get(params.name)
+            if tool is not None:
+                try:
+                    jsonschema.validate(instance=arguments, schema=tool.input_schema)
+                except jsonschema.ValidationError as e:
+                    return _error_result(f"Input validation error: {e.message}")
+            content = await self._dispatch(params.name, arguments)
+            return CallToolResult(content=content, is_error=False)
+        except Exception as e:
+            return _error_result(str(e))
 
-                if name == "db_describe_profile":
-                    p = self._get_profile(arguments["profile"])
-                    return _text(_detail_for_profile(p))
+    async def _dispatch(self, name: str, arguments: dict[str, Any]) -> list[TextContent]:
+        try:
+            if name == "db_list_profiles":
+                return _text([_summary_for_profile(p) for p in self.profiles.values()])
 
-                if name == "db_query":
-                    return await asyncio.to_thread(
-                        self._handle_query,
-                        arguments["profile"],
-                        arguments["sql"],
-                        int(arguments.get("limit") or DEFAULT_ROW_LIMIT),
-                        arguments.get("params"),
-                    )
+            if name == "db_describe_profile":
+                p = self._get_profile(arguments["profile"])
+                return _text(_detail_for_profile(p))
 
-                if name == "db_plan_write":
-                    return await asyncio.to_thread(
-                        self._handle_plan_write, arguments["profile"], arguments["sql"]
-                    )
+            if name == "db_query":
+                return await asyncio.to_thread(
+                    self._handle_query,
+                    arguments["profile"],
+                    arguments["sql"],
+                    int(arguments.get("limit") or DEFAULT_ROW_LIMIT),
+                    arguments.get("params"),
+                )
 
-                if name == "db_execute_write":
-                    return await asyncio.to_thread(
-                        self._handle_execute_write,
-                        arguments["profile"],
-                        arguments["sql"],
-                        arguments["approval_token"],
-                    )
+            if name == "db_plan_write":
+                return await asyncio.to_thread(
+                    self._handle_plan_write, arguments["profile"], arguments["sql"]
+                )
 
-                if name == "db_list_tables":
-                    return await asyncio.to_thread(
-                        self._handle_list_tables,
-                        arguments["profile"],
-                        arguments.get("like"),
-                    )
+            if name == "db_execute_write":
+                return await asyncio.to_thread(
+                    self._handle_execute_write,
+                    arguments["profile"],
+                    arguments["sql"],
+                    arguments["approval_token"],
+                )
 
-                if name == "db_describe_table":
-                    return await asyncio.to_thread(
-                        self._handle_describe_table,
-                        arguments["profile"],
-                        arguments["table"],
-                    )
+            if name == "db_list_tables":
+                return await asyncio.to_thread(
+                    self._handle_list_tables,
+                    arguments["profile"],
+                    arguments.get("like"),
+                )
 
-                if name == "db_explain":
-                    return await asyncio.to_thread(
-                        self._handle_explain, arguments["profile"], arguments["sql"]
-                    )
+            if name == "db_describe_table":
+                return await asyncio.to_thread(
+                    self._handle_describe_table,
+                    arguments["profile"],
+                    arguments["table"],
+                )
 
-                return _err(f"Unknown tool: {name}")
-            except ProfileError as e:
-                return _err(str(e))
-            except Exception as e:  # last-resort guard; details summarized
-                return _err(_summarize_db_error(e))
+            if name == "db_explain":
+                return await asyncio.to_thread(
+                    self._handle_explain, arguments["profile"], arguments["sql"]
+                )
 
+            return _err(f"Unknown tool: {name}")
+        except ProfileError as e:
+            return _err(str(e))
+        except Exception as e:  # last-resort guard; details summarized
+            return _err(_summarize_db_error(e))
     # ---- handlers ----
 
     def _handle_query(
@@ -586,7 +634,43 @@ def build_server() -> DBMCPServer:
     )
 
 
-def main() -> None:
+def _parse_args(argv: list[str] | None) -> argparse.Namespace:
+    from .http_app import DEFAULT_HOST, DEFAULT_PORT
+
+    parser = argparse.ArgumentParser(
+        prog="db-mcp",
+        description="Policy-enforced MCP database server. Serves stdio unless --http is given.",
+    )
+    parser.add_argument(
+        "--http", action="store_true",
+        help="Serve Streamable HTTP at /mcp instead of stdio.",
+    )
+    parser.add_argument(
+        "--host", default=os.environ.get("DB_MCP_HTTP_HOST", DEFAULT_HOST),
+        help=f"HTTP bind address (default {DEFAULT_HOST}, env DB_MCP_HTTP_HOST).",
+    )
+    parser.add_argument(
+        "--port", type=int, default=int(os.environ.get("DB_MCP_HTTP_PORT", DEFAULT_PORT)),
+        help=f"HTTP port (default {DEFAULT_PORT}, env DB_MCP_HTTP_PORT).",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> None:
+    args = _parse_args(argv)
+    if args.http:
+        from .http_app import default_token_path, load_or_create_token, serve_http
+
+        # Resolve the token before opening any tunnels so a bad token file
+        # fails fast instead of after prewarm.
+        token = load_or_create_token(default_token_path())
+        server = build_server()
+        try:
+            serve_http(server, token=token, host=args.host, port=args.port)
+        finally:
+            server.pools.close_all()
+        return
+
     server = build_server()
     try:
         asyncio.run(server.run())

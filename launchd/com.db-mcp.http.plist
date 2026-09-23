@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.db-mcp.http</string>
+
+  <!-- Filled in by scripts/install-launchd.sh with absolute paths. -->
+  <key>ProgramArguments</key>
+  <array>
+    <string>__DB_MCP__</string>
+    <string>--http</string>
+  </array>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>DB_MCP_HTTP_HOST</key>
+    <string>127.0.0.1</string>
+    <key>DB_MCP_HTTP_PORT</key>
+    <string>__PORT__</string>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+
+  <!-- Always-on: start at login, restart if it dies. -->
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+
+  <key>StandardOutPath</key>
+  <string>__HOME__/Library/Logs/db-mcp/http.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>__HOME__/Library/Logs/db-mcp/http.err.log</string>
+</dict>
+</plist>
